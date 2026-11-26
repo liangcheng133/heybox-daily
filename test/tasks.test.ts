@@ -191,6 +191,21 @@ test('post selection includes the feed pull parameters required by the API', asy
   assert.ok(candidate.src === 'link');
   assert.equal(candidate.link_id, 'existing-post');
 });
+test('final verification re-reads a transient revert instead of failing', async () => {
+  let reads = 0;
+  const client = mockClient({ tasks: async () => result(reads++ === 1 ? ['finish', 'waiting', 'finish'] : ['finish', 'finish', 'finish']),
+    signState: async () => state });
+  const summary = await runDaily(client, '12345', { now, log: quiet, sleep: async () => {} });
+  assert.equal(summary.completed, true);
+  assert.equal(reads, 3, 'initial read, reverted read, recovered read');
+});
+test('final verification names the offending task after bounded re-reads', async () => {
+  let reads = 0;
+  const client = mockClient({ tasks: async () => result(reads++ ? ['finish', 'finish', 'waiting'] : ['finish', 'finish', 'finish']),
+    signState: async () => state });
+  await assert.rejects(runDaily(client, '12345', { now, log: quiet, sleep: async () => {} }), /\(31\)=waiting/);
+  assert.equal(reads, 6, 'initial read, verification read and four bounded re-reads');
+});
 test('game review share uses an existing review author and the canonical share_data path', async () => {
   const candidate = await selectShare(mockClient({ web: async (endpoint, query) => {
     if (endpoint === '/game/all_recommend/v2') return { all_list: [{ appid: 'game', h_src: 'source' }] };

@@ -43,6 +43,17 @@ export function signedToday(state: SignState | undefined, time = Date.now()) {
   return ['ok', 'ignore'].includes(state?.state ?? '') && Number(state?.signed_date) === Math.floor((time / 1000 + 8 * 3600) / 86400);
 }
 
+/** 未达标项；只列异常项，让失败信息能直接指到是哪个任务翻了状态。 */
+function pendingTasks(state: Inspection): string[] {
+  const pending: string[] = [];
+  if (!state.signed) pending.push('签到');
+  for (const id of shareIds) {
+    const task = state.tasks.find(item => item.id === id);
+    if (task?.state !== 'finish') pending.push(`${names[id]}(${id})=${task?.state ?? 'missing'}`);
+  }
+  return pending;
+}
+
 interface GameCandidate { app_id: string; h_src: string }
 function gamesIn(node: unknown, output: GameCandidate[] = []): GameCandidate[] {
   if (!node || typeof node !== 'object') return output;
@@ -82,8 +93,8 @@ export async function inspect(client: Pick<TaskClient, 'tasks' | 'signState'>, a
   return { ...current, signed: signedToday(sign, now()) };
 }
 
-interface RunOptions { onSignDiagnostic?: (event: SignDiagnostic) => void; onStage?: (stage: string) => void; now?: () => number; sleep?: (ms: number) => Promise<unknown>; log?: (message: string) => void; checkpoint?: () => Promise<void>; onSnapshot?: (value: TaskSnapshot, expDelta: number | undefined) => void; onTask?: (id: keyof TaskExecution, action: 'executed' | 'skipped') => void }
-export async function runDaily(client: TaskClient, account: string, { now = Date.now, sleep = setTimeout, log = console.log, checkpoint = async () => {}, onSnapshot = () => {}, onTask = () => {}, onStage = () => {}, onSignDiagnostic }: RunOptions = {}) {
+interface RunOptions { onSignDiagnostic?: (event: SignDiagnostic) => void; onStage?: (stage: string) => void; now?: () => number; sleep?: (ms: number) => Promise<unknown>; log?: (message: string) => void; checkpoint?: () => Promise<void>; onSnapshot?: (value: TaskSnapshot, expDelta: number | undefined) => void; onTask?: (id: keyof TaskExecution, action: 'executed' | 'skipped') => void; verifyDelays?: number[] }
+export async function runDaily(client: TaskClient, account: string, { now = Date.now, sleep = setTimeout, log = console.log, checkpoint = async () => {}, onSnapshot = () => {}, onTask = () => {}, onStage = () => {}, onSignDiagnostic, verifyDelays = delays }: RunOptions = {}) {
   const diagnose = (event: Omit<SignDiagnostic, 'at'>) => {
     try { onSignDiagnostic?.({ ...event, at: new Date(now()).toISOString() }); }
     catch { /* Diagnostic output must not change task execution. */ }
@@ -153,11 +164,18 @@ export async function runDaily(client: TaskClient, account: string, { now = Date
     log(`${names[id]}完成`);
   }
   onStage('verify');
-  const after = await inspect(client, account, now);
+  let after = await inspect(client, account, now);
   record(after);
-  if (!after.signed || shareIds.some(id => after.tasks.find(task => task.id === id)!.state !== 'finish')) {
-    throw new Error('最终状态未通过检查，可能跨日或任务状态已变化');
+  // 任务列表有最终一致性抖动：刚确认完成的分享项可能短暂翻回 waiting，读一次就判死会误报失败。
+  // 按与结算相同的阶梯有界重读；调用方可用 verifyDelays 覆盖（自带 reconcile 的场景传空数组即可跳过）。
+  for (const delay of verifyDelays) {
+    if (!pendingTasks(after).length) break;
+    await sleep(delay);
+    after = await inspect(client, account, now);
+    record(after);
   }
+  const pending = pendingTasks(after);
+  if (pending.length) throw new Error(`最终状态未通过检查：${pending.join('；')}`);
   return { completed: true, expDelta, coinDelta: after.coin - before.coin,
     batteryDelta: before.battery === undefined || after.battery === undefined ? undefined : after.battery - before.battery,
     execution, snapshot: after };
